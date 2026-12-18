@@ -89,17 +89,26 @@ PioneerDDJSX2.playLeds = function(value, group) {
     }
 };
 
-// tempo direction triangles
+// takeover triangles: point the way to move the fader to reach the deck's tempo
 PioneerDDJSX2.rateLeds = function(value, group) {
-    const deck = PioneerDDJSX2.groupIndex(group);
-    midi.sendShortMsg(0x90 + deck, 0x34, value > 0 ? 0x7F : 0x00);
-    midi.sendShortMsg(0x90 + deck, 0x37, value < 0 ? 0x7F : 0x00);
+    const P = PioneerDDJSX2;
+    const deck = P.groupIndex(group);
+    const pos = P.faderPos[deck % 2];
+    if (Math.abs(value - pos) > 1 / 128) { // tempo changed by Mixxx (sync, reset, GUI...)
+        P.tempoTaken[deck] = false;
+    }
+    const show = !P.tempoTaken[deck] && pos !== undefined;
+    // 0x34 points towards higher MIDI values, i.e. lower rate
+    midi.sendShortMsg(0x90 + deck, 0x34, show && value < pos ? 0x7F : 0x00);
+    midi.sendShortMsg(0x90 + deck, 0x37, show && value > pos ? 0x7F : 0x00);
 };
 
-PioneerDDJSX2.pitchAdjustLeds = function(value, group) {
-    const deck = PioneerDDJSX2.groupIndex(group);
-    midi.sendShortMsg(0x90 + deck, 0x4A, value < 0 ? 0x7F : 0x00);
-    midi.sendShortMsg(0x90 + deck, 0x4B, value > 0 ? 0x7F : 0x00);
+PioneerDDJSX2.flipLeds = function(deck) {
+    const P = PioneerDDJSX2;
+    midi.sendShortMsg(0x90 + deck, 0x49, P.flips[deck][P.flipSlot[deck]] ? 0x7F : 0x00); // SLOT: slot has a flip
+    midi.sendShortMsg(0x90 + deck, 0x4A, P.flipRec[deck] ? 0x7F : 0x00);
+    midi.sendShortMsg(0x90 + deck, 0x4B, P.flipStep[deck] >= 0 ? 0x7F : 0x00);
+    midi.sendShortMsg(0x90 + deck, 0x5A, P.flipLoop[deck] ? 0x7F : 0x00);
 };
 
 PioneerDDJSX2.unloadLights = function(value, group) {
@@ -114,6 +123,11 @@ PioneerDDJSX2.unloadLights = function(value, group) {
 };
 
 PioneerDDJSX2.loadActions = function(value, group) {
+    const deck = PioneerDDJSX2.groupIndex(group);
+    PioneerDDJSX2.flips[deck] = []; // flips belong to the track
+    PioneerDDJSX2.flipRec[deck] = null;
+    PioneerDDJSX2.flipStep[deck] = -1;
+    PioneerDDJSX2.flipLeds(deck);
     if (value) {
         midi.sendShortMsg(0x9B, PioneerDDJSX2.groupIndex(group), 0x7F); // load animation
         PioneerDDJSX2.setFilterResonance();

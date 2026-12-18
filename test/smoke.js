@@ -13,6 +13,7 @@ const values = {"[App]num_samplers": 16};
 const sent = [];
 const inputs = new Map(); // MIDI key -> handler
 let conns = [];
+const timers = [];
 const get = (group, key) => values[group + key] ?? (/position$/.test(key) ? -1 : 0);
 const settings = {centerLight: "beats", seratoMode: true};
 const midiKey = (status, note) => (status << 8) | note;
@@ -42,7 +43,8 @@ const mixxx = {
         },
         beginTimer(ms, callback) {
             assert.strictEqual(typeof callback, "function");
-            return 1;
+            timers.push(callback);
+            return timers.length;
         },
         stopTimer() {},
         scratchEnable() {},
@@ -101,6 +103,148 @@ for (const mode of Object.values(P.padModes)) {
 P.cueLoopOn = [true, true, false, false];
 mixxx.engine.setValue("[Channel2]", "loop_enabled", 0);
 assert.deepStrictEqual(P.cueLoopOn, [true, false, false, false]);
+
+// tempo fader takeover: no jump until the fader passes the deck's tempo, triangles point the way
+P.faderPos = [];
+P.tempoTaken.fill(false);
+mixxx.engine.setValue("[Channel1]", "rate", 0);
+mixxx.engine.setValue("[Channel3]", "rate", 0);
+const fader = value => inputs.get(midiKey(0xB0, 0x00))(0, 0x00, value, 0xB0);
+const triangles = status => [0x34, 0x37].map(n => sent.filter(m => m[0] === status && m[1] === n).at(-1)[2]);
+fader(64); // first move takes over
+assert.strictEqual(get("[Channel1]", "rate"), 0);
+mixxx.engine.setValue("[Channel1]", "rate", 0.5); // e.g. sync
+assert.deepStrictEqual(triangles(0x90), [0x00, 0x7F]);
+fader(60); // not there yet
+assert.strictEqual(get("[Channel1]", "rate"), 0.5);
+assert.deepStrictEqual(triangles(0x90), [0x00, 0x7F]);
+fader(0); // passes 0.5: picked up
+assert.strictEqual(get("[Channel1]", "rate"), 1);
+assert.deepStrictEqual(triangles(0x90), [0x00, 0x00]);
+assert.strictEqual(get("[Channel3]", "rate"), 0, "deck 3 shares the fader but wasn't active");
+assert.deepStrictEqual(triangles(0x92), [0x7F, 0x00]);
+
+// SHIFT + jog: super fast search moves superSearchSeconds per wheel turn, clamped to the track
+mixxx.engine.setValue("[Channel2]", "duration", 300);
+mixxx.engine.setValue("[Channel2]", "playposition", 0.5);
+const search = value => inputs.get(midiKey(0xB1, 0x1F))(1, 0x1F, value, 0xB1);
+search(0x40 + 8);
+const expected = 0.5 + 8 / P.settings.jogResolution * P.settings.superSearchSeconds / 300;
+assert(Math.abs(get("[Channel2]", "playposition") - expected) < 1e-9);
+mixxx.engine.setValue("[Channel2]", "playposition", 0);
+search(0x40 - 8);
+assert.strictEqual(get("[Channel2]", "playposition"), 0);
+
+// 1/2X and 2X resize loops that Mixxx won't (not matching beatloop_size), keeping the start
+mixxx.engine.setValue("[Channel1]", "loop_start_position", 1000);
+mixxx.engine.setValue("[Channel1]", "loop_end_position", 5000);
+mixxx.engine.setValue("[Channel1]", "loop_enabled", 1);
+inputs.get(midiKey(0x90, 0x12))(0, 0x12, 0x7F, 0x90);
+assert.strictEqual(get("[Channel1]", "loop_end_position"), 3000);
+inputs.get(midiKey(0x90, 0x13))(0, 0x13, 0x7F, 0x90);
+assert.strictEqual(get("[Channel1]", "loop_end_position"), 5000);
+assert.strictEqual(get("[Channel1]", "loop_halve"), 0, "button released, LED off");
+
+// flip: record hot cue presses, replay them at the same track positions, loop at the end
+{
+    const g = "[Channel1]";
+    const pressed = [];
+    const spy = [1, 2].map(n => mixxx.engine.makeConnection(g, `hotcue_${n}_activate`, v => v && pressed.push(n)));
+    const button = note => inputs.get(midiKey(0x90, note))(0, note, 0x7F, 0x90);
+    const pad = n => inputs.get(midiKey(0x97, n - 1))(7, n - 1, 0x7F, 0x97);
+    const at = pos => mixxx.engine.setValue(g, "playposition", pos);
+    mixxx.engine.setValue(g, "duration", 100);
+    P.loadActions(1, g);
+    P.flipSlot[0] = 0; // the press-everything loop above moved these
+    P.flipLoop[0] = false;
+    mixxx.engine.setValue(g, "hotcue_1_status", 1);
+    mixxx.engine.setValue(g, "hotcue_2_status", 1);
+    button(0x4A); // REC
+    at(0.10); pad(1); // start
+    at(0.20); pad(2);
+    at(0.30); button(0x4A); // end
+    assert.deepStrictEqual(pressed, [1, 2]);
+    pressed.length = 0;
+    button(0x4B); // START
+    assert.deepStrictEqual(pressed, [1]);
+    at(0.15); at(0.201); // reaches the second press
+    assert.deepStrictEqual(pressed, [1, 2]);
+    at(0.25); at(0.301); // end without loop: done
+    assert.strictEqual(P.flipStep[0], -1);
+    button(0x5A); // LOOP
+    button(0x4B);
+    at(0.201); at(0.301); // end with loop: back to the first cue
+    assert.deepStrictEqual(pressed, [1, 2, 1, 2, 1]);
+    at(0.9); // DJ jumped far away: nothing fires
+    assert.strictEqual(pressed.length, 5);
+    button(0x49); // SLOT 2 is empty
+    button(0x4B);
+    assert.strictEqual(P.flipStep[0], -1);
+    spy.forEach(c => c.disconnect());
+}
+
+// fader start sets play instead of toggling it
+mixxx.engine.setValue("[Channel1]", "play", 1);
+inputs.get(midiKey(0x90, 0x66))(0, 0x66, 0x7F, 0x90);
+assert.strictEqual(get("[Channel1]", "play"), 1);
+
+// GRID CLEAR lights its own LED, not GRID ADJUST's
+inputs.get(midiKey(0x90, 0x65))(0, 0x65, 0x7F, 0x90);
+assert.deepStrictEqual(sent.at(-1), [0x90, 0x65, 0x7F]);
+
+// grid edit works from the jog top with VINYL on (0x22) and off (0x23)
+for (const cc of [0x22, 0x23]) {
+    mixxx.engine.setValue("[Channel1]", "beats_translate_later", 0);
+    inputs.get(midiKey(0x90, 0x0A))(0, 0x0A, 0x7F, 0x90); // hold GRID SLIDE
+    inputs.get(midiKey(0xB0, cc))(0, cc, 0x41, 0xB0);
+    inputs.get(midiKey(0x90, 0x0A))(0, 0x0A, 0x00, 0x90);
+    assert.strictEqual(get("[Channel1]", "beats_translate_later"), 1, `grid slide via ${cc}`);
+}
+
+// SLICER and SLICER LOOP light their mode button with the beat jump size color
+for (const note of [0x20, 0x6D]) {
+    inputs.get(midiKey(0x90, note))(0, note, 0x7F, 0x90);
+    assert.deepStrictEqual(sent.at(-1), [0x90, note, P.settings.beatjumpColors[P.beatjumpPrec[0]]]);
+}
+
+// VINYL toggles its LED
+const vinyl = P.vinylOn[0];
+inputs.get(midiKey(0x90, 0x17))(0, 0x17, 0x7F, 0x90);
+assert.deepStrictEqual(sent.at(-1), [0x90, 0x0D, vinyl ? 0x00 : 0x7F]);
+
+// slip: end of a scratch, loop or reverse turns slip off (Mixxx jumps back) and on again a moment later
+{
+    const g = "[Channel1]";
+    const slip = () => get(g, "slip_enabled");
+    const ends = {
+        scratch() {
+            mixxx.engine.isScratching = () => true;
+            P.toggleScratch(0, false);
+            mixxx.engine.isScratching = () => false;
+        },
+        loop: () => mixxx.engine.setValue(g, "loop_enabled", 0),
+        reverse() {
+            P.reverse[0] = true;
+            inputs.get(midiKey(0x90, 0x38))(0, 0x38, 0x7F, 0x90);
+        },
+    };
+    for (const [name, end] of Object.entries(ends)) {
+        mixxx.engine.setValue(g, "loop_enabled", 1);
+        mixxx.engine.setValue(g, "slip_enabled", 1);
+        end();
+        assert.strictEqual(slip(), 0, `${name}: jumps back`);
+        timers.at(-1)();
+        assert.strictEqual(slip(), 1, `${name}: slip on again`);
+    }
+    // SLIP pressed while jumping back turns slip off for good
+    ends.loop();
+    inputs.get(midiKey(0x90, 0x40))(0, 0x40, 0x7F, 0x90);
+    assert.strictEqual(slip(), 0);
+    assert.strictEqual(P.slipTimer[0], 0);
+    // without slip nothing happens
+    ends.scratch();
+    assert.strictEqual(slip(), 0);
+}
 
 // tempo range is a real value, not a normalized parameter
 assert.strictEqual(get("[Channel1]", "rateRange"), P.settings.tempoRanges[P.tempoRange[0]]);

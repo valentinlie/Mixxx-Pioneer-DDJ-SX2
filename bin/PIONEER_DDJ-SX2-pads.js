@@ -35,13 +35,10 @@ PioneerDDJSX2.setPadMode = function(channel, control, value) {
         color = P.settings.cueLoopColor;
         P.cueLoopLeds(channel);
         break;
-    case P.padModes.slicerLoop: {
-        const beat = P.currentBeat(P.deckGroup(channel)) % 8;
-        for (let i = 0; i < 8; i++) {
-            P.padLed(channel, 0x60 + i, beat === i ? 0x28 : 0x01);
-        }
+    case P.padModes.beatJump:
+    case P.padModes.slicerLoop:
+        color = P.settings.beatjumpColors[P.beatjumpPrec[channel]];
         break;
-    }
     }
     midi.sendShortMsg(0x90 + channel, control, color);
 };
@@ -73,11 +70,19 @@ PioneerDDJSX2.samplerParam = dir => function(channel, control, value) {
     }
 };
 
-PioneerDDJSX2.cueLoopParam = key => function(channel, control, value) {
-    engine.setValue(PioneerDDJSX2.deckGroup(channel), key, value === 0x7F ? 1 : 0);
-};
-
 // PADS (MIDI channel 7-10 = deck 1-4) //
+
+// records the press when a flip is recording; empty pads set a cue, which isn't recorded
+PioneerDDJSX2.hotCuePad = function(channel, control, value) {
+    const deck = channel - 7;
+    const group = PioneerDDJSX2.deckGroup(deck);
+    const n = control + 1;
+    const cues = PioneerDDJSX2.flipRec[deck];
+    if (value === 0x7F && cues && engine.getValue(group, `hotcue_${n}_status`)) {
+        cues.push({at: engine.getValue(group, "playposition"), n});
+    }
+    engine.setValue(group, `hotcue_${n}_activate`, value === 0x7F ? 1 : 0);
+};
 
 // upper row jumps forward, lower row backward
 PioneerDDJSX2.beatJumpPad = function(channel, control, value) {

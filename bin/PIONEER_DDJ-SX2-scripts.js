@@ -43,13 +43,17 @@ PioneerDDJSX2.settings = {
     beta: 1 / 8 / 32,
     jogResolution: 2054, // 2054 for accurate scratches (until we find a more accurate value)
     vinylSpeed: 33 + 1 / 3,
+    superSearchSeconds: 30, // track seconds per jog wheel turn with SHIFT
     safeScratchTimeout: 20, // ms, the minimum Mixxx allows
+    slipReturnDelay: 50, // ms, has to be longer than one audio buffer
     loopIntervals: ["0.03125", "0.0625", "0.125", "0.25", "0.5", "1", "2", "4", "8", "16", "32", "64"],
     tempoRanges: [0.08, 0.16, 0.5, 0.9],
     rollColors: [0x1D, 0x16, 0x13, 0x0D, 0x05],
     // one per loop interval that beat jump can reach (precision 0..8 + pad 0..3)
     beatjumpColors: [0x3C, 0x3A, 0x38, 0x36, 0x34, 0x32, 0x30, 0x2E, 0x2C, 0x2A, 0x28, 0x26],
     cueLoopColor: 0x01,
+    flipSlots: 6, // like Serato
+    flipWindow: 0.5, // seconds: how late a flip action may still fire after its track position
     // user preferences from the .midi.xml <settings>, read in init()
     centerLight: "beats",
     seratoMode: true,
@@ -78,16 +82,26 @@ PioneerDDJSX2.reverse = [false, false, false, false];
 PioneerDDJSX2.vinylOn = [true, true, true, true];
 PioneerDDJSX2.padMode = [0, 0, 0, 0];
 PioneerDDJSX2.tempoRange = [0, 0, 0, 0]; // index into settings.tempoRanges
+PioneerDDJSX2.tempoTaken = [false, false, false, false]; // tempo fader controls the deck's rate
+PioneerDDJSX2.faderPos = []; // left/right tempo fader position as a rate, undefined until moved
 PioneerDDJSX2.closestBeatToLoopIn = [0, 0, 0, 0];
 PioneerDDJSX2.gridSlide = [false, false, false, false];
 PioneerDDJSX2.gridAdjust = [false, false, false, false];
 PioneerDDJSX2.jogRingPos = [-1, -1, -1, -1];
 PioneerDDJSX2.disableScratchTimer = [0, 0, 0, 0];
+PioneerDDJSX2.slipTimer = [0, 0, 0, 0]; // slip is briefly off while jumping back
 PioneerDDJSX2.rollPrec = [2, 2, 2, 2];
 PioneerDDJSX2.beatjumpPrec = [2, 2, 2, 2];
 PioneerDDJSX2.samplerBank = [0, 0, 0, 0];
 PioneerDDJSX2.cueLoopOn = [false, false, false, false];
 PioneerDDJSX2.cueLoopPad = [0, 0, 0, 0];
+
+// flip state, see FLIP in controls.js
+PioneerDDJSX2.flips = [[], [], [], []]; // per deck and slot: {cues: [{at, n}], end}
+PioneerDDJSX2.flipSlot = [0, 0, 0, 0];
+PioneerDDJSX2.flipRec = [null, null, null, null]; // cues recorded so far, null when not recording
+PioneerDDJSX2.flipStep = [-1, -1, -1, -1]; // next cue to play, -1 when not playing
+PioneerDDJSX2.flipLoop = [false, false, false, false];
 
 // sampler state
 PioneerDDJSX2.samplerVolume = 1;
@@ -119,6 +133,22 @@ PioneerDDJSX2.setLoop = function(group, on) {
         engine.setValue(group, "reloop_toggle", 1);
         engine.setValue(group, "reloop_toggle", 0);
     }
+};
+
+// Like Serato, jump back to where the track would be at the end of a scratch, loop or reverse.
+// Mixxx only jumps back when slip_enabled turns off and reads it once per audio buffer,
+// so turn it off and back on a moment later.
+// shortcut: assumes audio buffers are shorter than slipReturnDelay, raise it if the jump back gets skipped.
+PioneerDDJSX2.slipReturn = function(deck) {
+    const group = PioneerDDJSX2.deckGroup(deck);
+    if (!engine.getValue(group, "slip_enabled")) {
+        return;
+    }
+    engine.setValue(group, "slip_enabled", 0);
+    PioneerDDJSX2.slipTimer[deck] = engine.beginTimer(PioneerDDJSX2.settings.slipReturnDelay, () => {
+        PioneerDDJSX2.slipTimer[deck] = 0;
+        engine.setValue(group, "slip_enabled", 1);
+    }, true);
 };
 
 PioneerDDJSX2.stopCueLoop = function(deck) {
@@ -157,6 +187,7 @@ PioneerDDJSX2.init = function() {
         midi.sendShortMsg(0x90 + deck, 0x0B, 0x10); // play button decoration
         midi.sendShortMsg(0x90 + deck, 0x1B, 0x7F); // hot cue pad mode
         midi.sendShortMsg(0x90 + deck, 0x0D, 0x7F); // vinyl mode
+        PioneerDDJSX2.flipLeds(deck);
     }
     PioneerDDJSX2.lightsTimer = engine.beginTimer(250, PioneerDDJSX2.blink);
 };
@@ -215,11 +246,12 @@ PioneerDDJSX2.bindConnections = function() {
         P.connect(group, "playposition", P.jogRingLeds);
         P.connect(group, "play_indicator", P.playLeds);
         P.connect(group, "rate", P.rateLeds);
-        P.connect(group, "pitch_adjust", P.pitchAdjustLeds);
+        P.connect(group, "playposition", P.flipTick);
         P.connect(group, "beat_next", P.beatLeds);
         P.connect(group, "loop_enabled", P.loopLeds);
         P.connect(group, "loop_start_position", P.loopLeds);
         P.connect(group, "loop_end_position", P.loopLeds);
+        P.connect(group, "loop_enabled", value => value || P.slipReturn(deck)); // also rolls
         P.connectLed(group, "sync_enabled", 0x90 + deck, 0x58);
         P.connectLed(group, "cue_indicator", 0x90 + deck, 0x48);
         P.connectLed(group, "cue_indicator", 0x90 + deck, 0x0C);
@@ -269,6 +301,10 @@ PioneerDDJSX2.bindInputs = function() {
         // handler, statuses, first note, number of notes
         [P.setGridSlide, deck, 0x0A],
         [P.loopIn, deck, 0x10],
+        [P.flipSlotSelect, deck, 0x49],
+        [P.flipRecord, deck, 0x4A],
+        [P.flipStart, deck, 0x4B],
+        [P.flipLoopToggle, deck, 0x5A], // SHIFT + REC
         [P.autoLoop, deck, 0x14],
         [P.toggleVinyl, deck, 0x17],
         [P.inputSelect, deck, 0x19],
@@ -288,8 +324,10 @@ PioneerDDJSX2.bindInputs = function() {
         [P.samplerParam(1), deck, 0x2F],
         [P.samplerParam(-1), deck, 0x2B],
         [P.samplerParam(1), deck, 0x33],
-        [P.cueLoopParam("loop_halve"), deck, 0x28],
-        [P.cueLoopParam("loop_double"), deck, 0x30],
+        [P.loopResize("loop_halve", 1 / 2), deck, 0x12],
+        [P.loopResize("loop_double", 2), deck, 0x13],
+        [P.loopResize("loop_halve", 1 / 2), deck, 0x28], // PARAMETER in cue loop pad mode
+        [P.loopResize("loop_double", 2), deck, 0x30],
         [P.jogSeekTouch, deck, 0x35],
         [P.jogScratchTouch, deck, 0x36],
         [P.reverseButton, deck, 0x38],
@@ -299,11 +337,14 @@ PioneerDDJSX2.bindInputs = function() {
         [P.syncPair(false), deck, 0x5C],
         [P.setTempoRange, deck, 0x60],
         [P.clearGrid, deck, 0x65],
+        [P.faderStart, deck, 0x66],
         [P.setGridAdjust, deck, 0x79],
+        [P.tempoFader, deckCC, 0x00],
         [P.jogPitchBend, deckCC, 0x21],
         [P.jogScratchTurn, deckCC, 0x22],
         [P.jogSeekTurn, deckCC, 0x23],
-        [P.jogSeek, deckCC, 0x26],
+        [P.jogSuperSearch, deckCC, 0x1F], // touching the top
+        [P.jogSuperSearch, deckCC, 0x26], // turning the side
         [P.effectButton, fx, 0x47, 3],
         [P.effectTap, fx, 0x4A],
         [P.effectSelect, fx, 0x63, 3],
@@ -318,6 +359,7 @@ PioneerDDJSX2.bindInputs = function() {
         [P.crossfaderCurve, browserCC, 0x01],
         [P.setSamplerVolume, browserCC, 0x03],
         [P.rotarySelector, browserCC, 0x40],
+        [P.hotCuePad, pads, 0x00, 8],
         [P.rollPad, pads, 0x10, 8],
         [P.beatJumpPad, pads, 0x20, 8],
         [P.beatJumpPad, pads, 0x60, 8],
