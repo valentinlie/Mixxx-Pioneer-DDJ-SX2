@@ -82,8 +82,10 @@ see the performance pads section for what each mode does.
 - HOT CUE (press for over 1 second): toggles quantize. same.
 - ROLL: roll mode.
 - SAVED LOOP (SHIFT + ROLL): saved loop mode.
-- SLICER: beat jump mode. an older version of this mapping had a basic, flawed implementation of a slicer, but I decided to remove it since it's not a native Mixxx feature.
-- SLICER LOOP (SHIFT + SLICER): also beat jump mode.
+- SLICER: beat jump mode.
+- SLICER LOOP (SHIFT + SLICER): no effect.
+
+the Serato-style slicer is still in the script, just off. to get it back on SLICER and SLICER LOOP, set `slicer: true` in `settings` in `PIONEER_DDJ-SX2-scripts.js`.
 - SAMPLER: sampler mode.
 - VELOCITY SAMPLER (SHIFT + SAMPLER): velocity sampler mode.
 - PARAMETER◀ / PARAMETER▶: depend on the pad mode (see performance pads).
@@ -169,22 +171,19 @@ these allow you to trigger... yeah. you know.
     - 1/4 shortest; 32 longest
     - 1/2 shortest; 64 longest
   - the color of the mode indicator will change to reflect the selected durations.
-- slicer mode: actually beat jump mode when using this mapping.
-  - the upper buttons trigger forward beat jumps.
-  - the lower buttons trigger backward beat jumps.
-  - pads at the left trigger shorter jumps.
-  - pads at the right trigger longer jumps.
-  - you can set the length of these jumps with PARAMETER◀ / PARAMETER▶. the available jump sizes (in beats) are:
-    - 1/32, 1/16, 1/8, 1/4
-    - 1/16,  1/8, 1/4, 1/2
-    -  1/8,  1/4, 1/2,   1 (default)
-    -  1/4,  1/2,   1,   2
-    -  1/2,    1,   2,   4
-    -    1,    2,   4,   8
-    -    2,    4,   8,  16
-    -    4,    8,  16,  32
-    -    8,   16,  32,  64
-  - the color of the mode indicator will change to reflect the selected lengths.
+- beat jump mode: jumps back/forward while staying on the beat. pads come in pairs (left back, right forward):
+  - top row: 1 beat, 4 beats
+  - bottom row: 16 beats, 32 beats
+  - change the sizes with `beatJumpSizes` in the script.
+  - inside an active loop, the loop moves along (Mixxx's beat jump).
+  - SHIFT + pad and PARAMETER◀ / PARAMETER▶ have no effect.
+- slicer mode (off by default, see SLICER): like Serato. the domain (8 beats by default) is split into 8 slices, one per pad.
+  - the domain is the block of beats under the playhead, counted from the track's first beat. once the playhead leaves it, the next block is the domain.
+  - the pad of the slice that is playing is white.
+  - holding a pad loops its slice. on release, the track continues where it would have been (like slip).
+  - jumps keep the position within the beat, so the deck stays in time. on a stopped deck, a pad just jumps to its slice.
+  - PARAMETER◀ / PARAMETER▶ set the domain to 8, 16, 32 or 64 beats (slices of 1, 2, 4 or 8 beats). the color of the mode indicator shows it.
+  - differences from Serato: no quantization setting (a held pad always loops the whole slice), and the beat grid must have a constant tempo.
 - sampler mode: trigger samples.
   - PARAMETER◀ / PARAMETER▶ choose between pages.
   - each page has 8 samples.
@@ -203,5 +202,5 @@ these allow you to trigger... yeah. you know.
   - pressing an empty pad while a loop is set saves it. pressing a saved pad plays its loop.
   - SHIFT + pad clears the saved loop.
   - PARAMETER◀ / PARAMETER▶ have no effect.
-- slicer loop mode: beat jump, same as slicer mode. it uses the jump sizes chosen in slicer mode.
+- slicer loop mode (off by default): same as slicer mode, but the domain loops (a Mixxx loop). leaving the mode ends the loop. PARAMETER◀ / PARAMETER▶ also set the domain here.
 - velocity sampler mode: same thing as sampler, except that the pads become pressure-sensitive and set the sample's volume when pressed.

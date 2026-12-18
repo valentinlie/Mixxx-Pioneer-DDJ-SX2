@@ -90,14 +90,17 @@ for (const [, status, note] of xml.matchAll(/<status>(\w+)<\/status>\s*<midino>(
 }
 
 // press and release everything, in every pad mode
-for (const mode of Object.values(P.padModes)) {
-    P.padMode.fill(mode);
-    for (const [key, handler] of inputs) {
-        for (const value of [0x7F, 0x00]) {
-            handler((key >> 8) & 0x0F, key & 0xFF, value, key >> 8);
+const pressAll = () => {
+    for (const mode of Object.values(P.padModes)) {
+        P.padMode.fill(mode);
+        for (const [key, handler] of inputs) {
+            for (const value of [0x7F, 0x00]) {
+                handler((key >> 8) & 0x0F, key & 0xFF, value, key >> 8);
+            }
         }
     }
-}
+};
+pressAll();
 
 // disabling a loop on one deck must not cancel another deck's cue loop
 P.cueLoopOn = [true, true, false, false];
@@ -201,11 +204,107 @@ for (const cc of [0x22, 0x23]) {
     assert.strictEqual(get("[Channel1]", "beats_translate_later"), 1, `grid slide via ${cc}`);
 }
 
-// SLICER and SLICER LOOP light their mode button with the beat jump size color
+// beat jump (SLICER by default): pad pairs jump back/forward, SLICER LOOP and PARAMETER do nothing
+{
+    const jumps = [];
+    const spy = mixxx.engine.makeConnection("[Channel1]", "beatjump", v => jumps.push(v));
+    inputs.get(midiKey(0x90, 0x20))(0, 0x20, 0x7F, 0x90);
+    assert.strictEqual(P.padMode[0], P.padModes.beatJump);
+    for (let pad = 0; pad < 8; pad++) {
+        inputs.get(midiKey(0x97, 0x20 + pad))(7, 0x20 + pad, 0x7F, 0x97);
+    }
+    assert.deepStrictEqual(jumps, [-1, 1, -4, 4, -16, 16, -32, 32]);
+    for (const note of [0x6D, 0x26, 0x2E]) {
+        assert(!inputs.has(midiKey(0x90, note)), `${note} unbound without the slicer`);
+    }
+    assert(!inputs.has(midiKey(0x97, 0x60)));
+    spy.disconnect();
+}
+
+// the slicer is still there behind settings.slicer
+const rebind = slicer => {
+    P.shutdown();
+    inputs.clear();
+    P.settings.slicer = slicer;
+    P.init();
+};
+rebind(true);
+pressAll();
+P.padMode.fill(P.padModes.hotCue);
+
+// SLICER and SLICER LOOP light their mode button with the domain size color
 for (const note of [0x20, 0x6D]) {
     inputs.get(midiKey(0x90, note))(0, note, 0x7F, 0x90);
-    assert.deepStrictEqual(sent.at(-1), [0x90, note, P.settings.beatjumpColors[P.beatjumpPrec[0]]]);
+    assert(sent.some(m => m[0] === 0x90 && m[1] === note && m[2] === P.settings.slicerColors[P.slicerDomain[0]]));
 }
+
+// slicer: 120 BPM, one beat = 44100 samples, playhead half way through beat 10 (slice 2 of the 8-beat domain 8..15)
+{
+    const g = "[Channel1]";
+    const beat = 44100;
+    let clock = 0;
+    context.Date = {now: () => clock};
+    const jumps = [];
+    const spy = mixxx.engine.makeConnection(g, "beatjump", v => jumps.push(v));
+    const at = b => {
+        mixxx.engine.setValue(g, "beat_next", (Math.floor(b) + 1) * beat);
+        mixxx.engine.setValue(g, "beat_distance", b % 1);
+    };
+    const loop = () => [get(g, "loop_start_position") / beat, get(g, "loop_end_position") / beat, get(g, "loop_enabled")];
+    const pad = (note, value) => inputs.get(midiKey(0x97, note))(7, note, value, 0x97);
+    for (const [key, value] of [["track_samplerate", 44100], ["file_bpm", 120], ["bpm", 120], ["play", 1], ["slip_enabled", 0]]) {
+        mixxx.engine.setValue(g, key, value);
+    }
+    P.slicerDomain[0] = 0;
+    P.slicerPad[0] = -1;
+    at(10.5);
+    inputs.get(midiKey(0x90, 0x20))(0, 0x20, 0x7F, 0x90); // SLICER
+    pad(0x23, 0x7F); // slice 3: one slice forward, looping
+    assert.deepStrictEqual(jumps, [1]);
+    assert.deepStrictEqual(loop(), [11, 12, 1]);
+    clock += 2000; // 4 beats: the track would be at 14.5
+    at(11.5);
+    pad(0x23, 0x00);
+    assert.deepStrictEqual(jumps, [1, 3]);
+    assert.strictEqual(get(g, "loop_enabled"), 0);
+    assert.strictEqual(P.slicerPad[0], -1);
+    assert.strictEqual(get(g, "slip_enabled"), 0, "no slip return on top of the slicer's jump");
+
+    // SLICER LOOP: the domain loops, the jump back wraps into it
+    jumps.length = 0;
+    at(10.5);
+    inputs.get(midiKey(0x90, 0x6D))(0, 0x6D, 0x7F, 0x90);
+    assert.deepStrictEqual(loop(), [8, 16, 1]);
+    pad(0x67, 0x7F); // slice 7
+    assert.deepStrictEqual(jumps, [5]);
+    assert.deepStrictEqual(loop(), [15, 16, 1]);
+    clock += 8000 + 100; // 16 beats (and a late clock): the track would be at 26.5, i.e. 10.5 in the domain
+    at(15.5);
+    pad(0x67, 0x00);
+    assert.deepStrictEqual(jumps, [5, -5]);
+    assert.deepStrictEqual(loop(), [8, 16, 1]);
+
+    // PARAMETER: 16-beat domain, 2-beat slices
+    inputs.get(midiKey(0x90, 0x32))(0, 0x32, 0x7F, 0x90);
+    assert.strictEqual(P.slicerDomain[0], 1);
+    assert.deepStrictEqual(loop(), [0, 16, 1]);
+    jumps.length = 0;
+    at(10.5);
+    pad(0x67, 0x7F); // from beat 10.5 (slice 5) to slice 7: 14.5
+    assert.deepStrictEqual(jumps, [4]);
+    assert.deepStrictEqual(loop(), [14, 16, 1]);
+    pad(0x67, 0x00);
+
+    // stopped deck: the pad just jumps
+    mixxx.engine.setValue(g, "play", 0);
+    jumps.length = 0;
+    pad(0x60, 0x7F);
+    assert.deepStrictEqual(jumps, [-10]);
+    assert.strictEqual(P.slicerPad[0], -1);
+    inputs.get(midiKey(0x90, 0x1B))(0, 0x1B, 0x7F, 0x90); // back to HOT CUE
+    spy.disconnect();
+}
+rebind(false);
 
 // VINYL toggles its LED
 const vinyl = P.vinylOn[0];

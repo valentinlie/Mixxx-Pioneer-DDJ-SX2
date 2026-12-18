@@ -127,18 +127,45 @@ PioneerDDJSX2.loadActions = function(value, group) {
     PioneerDDJSX2.flips[deck] = []; // flips belong to the track
     PioneerDDJSX2.flipRec[deck] = null;
     PioneerDDJSX2.flipStep[deck] = -1;
+    PioneerDDJSX2.slicerPad[deck] = -1; // a held pad's release no longer applies
     PioneerDDJSX2.flipLeds(deck);
     if (value) {
         midi.sendShortMsg(0x9B, PioneerDDJSX2.groupIndex(group), 0x7F); // load animation
         PioneerDDJSX2.setFilterResonance();
+        PioneerDDJSX2.beatJumpLeds(deck); // eject turned them off
     }
 };
 
 // jog center light counts beats
 PioneerDDJSX2.beatLeds = function(value, group) {
+    const deck = PioneerDDJSX2.groupIndex(group);
+    PioneerDDJSX2.slicerLeds(deck);
     if (PioneerDDJSX2.settings.centerLight === "beats") {
-        const deck = PioneerDDJSX2.groupIndex(group);
         midi.sendShortMsg(0xBB, 0x04 + deck, 1 + (PioneerDDJSX2.currentBeat(group) % 8));
+    }
+};
+
+// slicer pads: the slice under the playhead is white
+PioneerDDJSX2.slicerLeds = function(deck) {
+    const P = PioneerDDJSX2;
+    const mode = P.padMode[deck];
+    if (mode !== P.padModes.slicer && mode !== P.padModes.slicerLoop) {
+        return;
+    }
+    const beat = P.currentBeat(P.deckGroup(deck));
+    const size = P.slicerBeats(deck);
+    const current = beat < 0 ? -1 : Math.floor(beat % size / (size / 8));
+    for (let pad = 0; pad < 8; pad++) {
+        P.padLed(deck, (mode === P.padModes.slicer ? 0x20 : 0x60) + pad, pad === current ? 0x40 : 0x7F);
+    }
+};
+
+// beat jump pads: all lit in the mode color (shifted pads do nothing, so they stay dark)
+PioneerDDJSX2.beatJumpLeds = function(deck) {
+    if (PioneerDDJSX2.padMode[deck] === PioneerDDJSX2.padModes.beatJump) {
+        for (let pad = 0; pad < 8; pad++) {
+            midi.sendShortMsg(0x97 + deck, 0x20 + pad, 0x7F);
+        }
     }
 };
 

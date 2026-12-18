@@ -49,8 +49,9 @@ PioneerDDJSX2.settings = {
     loopIntervals: ["0.03125", "0.0625", "0.125", "0.25", "0.5", "1", "2", "4", "8", "16", "32", "64"],
     tempoRanges: [0.08, 0.16, 0.5, 0.9],
     rollColors: [0x1D, 0x16, 0x13, 0x0D, 0x05],
-    // one per loop interval that beat jump can reach (precision 0..8 + pad 0..3)
-    beatjumpColors: [0x3C, 0x3A, 0x38, 0x36, 0x34, 0x32, 0x30, 0x2E, 0x2C, 0x2A, 0x28, 0x26],
+    slicer: false, // false: SLICER is beat jump and SLICER LOOP does nothing; true: Serato-style slicer
+    slicerColors: [0x3C, 0x36, 0x30, 0x2A], // one per slicer domain: 8, 16, 32, 64 beats
+    beatJumpSizes: [1, 4, 16, 32], // beats, one per pad pair (back, forward)
     cueLoopColor: 0x01,
     flipSlots: 6, // like Serato
     flipWindow: 0.5, // seconds: how late a flip action may still fire after its track position
@@ -62,12 +63,13 @@ PioneerDDJSX2.settings = {
 PioneerDDJSX2.padModes = {
     hotCue: 0,
     roll: 1,
-    beatJump: 2, // the SLICER button
+    slicer: 2,
     sampler: 3,
     cueLoop: 4,
     savedLoop: 5,
     slicerLoop: 6,
     velocitySampler: 7,
+    beatJump: 8,
 };
 
 // general state
@@ -91,7 +93,9 @@ PioneerDDJSX2.jogRingPos = [-1, -1, -1, -1];
 PioneerDDJSX2.disableScratchTimer = [0, 0, 0, 0];
 PioneerDDJSX2.slipTimer = [0, 0, 0, 0]; // slip is briefly off while jumping back
 PioneerDDJSX2.rollPrec = [2, 2, 2, 2];
-PioneerDDJSX2.beatjumpPrec = [2, 2, 2, 2];
+PioneerDDJSX2.slicerDomain = [0, 0, 0, 0]; // 8 << this = domain beats
+PioneerDDJSX2.slicerPad = [-1, -1, -1, -1]; // held slicer pad, -1 when none
+PioneerDDJSX2.slicerFrom = [null, null, null, null]; // {beat, time} when the first pad went down
 PioneerDDJSX2.samplerBank = [0, 0, 0, 0];
 PioneerDDJSX2.cueLoopOn = [false, false, false, false];
 PioneerDDJSX2.cueLoopPad = [0, 0, 0, 0];
@@ -251,7 +255,8 @@ PioneerDDJSX2.bindConnections = function() {
         P.connect(group, "loop_enabled", P.loopLeds);
         P.connect(group, "loop_start_position", P.loopLeds);
         P.connect(group, "loop_end_position", P.loopLeds);
-        P.connect(group, "loop_enabled", value => value || P.slipReturn(deck)); // also rolls
+        // also rolls; the slicer jumps back on its own
+        P.connect(group, "loop_enabled", value => value || P.slicerPad[deck] >= 0 || P.slipReturn(deck));
         P.connectLed(group, "sync_enabled", 0x90 + deck, 0x58);
         P.connectLed(group, "cue_indicator", 0x90 + deck, 0x48);
         P.connectLed(group, "cue_indicator", 0x90 + deck, 0x0C);
@@ -297,7 +302,19 @@ PioneerDDJSX2.bindInputs = function() {
     const browserCC = [0xB6, 1]; // browser and global knobs
     const pads = [0x97, 4]; // performance pads, channel 7-10 = deck 1-4
     const padsCC = [0xB7, 4]; // velocity sampler gain
+    const slicer = P.settings.slicer ? [
+        [P.setPadMode, deck, 0x6D],
+        [P.slicerParam(-1), deck, 0x26],
+        [P.slicerParam(1), deck, 0x2E],
+        [P.slicerParam(-1), deck, 0x2A], // PARAMETER in slicer loop pad mode
+        [P.slicerParam(1), deck, 0x32],
+        [P.slicerPadPress, pads, 0x20, 8],
+        [P.slicerPadPress, pads, 0x60, 8],
+    ] : [
+        [P.beatJumpPad, pads, 0x20, 8],
+    ];
     const inputs = [
+        ...slicer,
         // handler, statuses, first note, number of notes
         [P.setGridSlide, deck, 0x0A],
         [P.loopIn, deck, 0x10],
@@ -314,12 +331,9 @@ PioneerDDJSX2.bindInputs = function() {
         [P.setPadMode, deck, 0x22],
         [P.setPadMode, deck, 0x69],
         [P.setPadMode, deck, 0x6B],
-        [P.setPadMode, deck, 0x6D],
         [P.setPadMode, deck, 0x6F],
         [P.rollParam(-1), deck, 0x25],
         [P.rollParam(1), deck, 0x2D],
-        [P.beatJumpParam(-1), deck, 0x26],
-        [P.beatJumpParam(1), deck, 0x2E],
         [P.samplerParam(-1), deck, 0x27],
         [P.samplerParam(1), deck, 0x2F],
         [P.samplerParam(-1), deck, 0x2B],
@@ -361,8 +375,6 @@ PioneerDDJSX2.bindInputs = function() {
         [P.rotarySelector, browserCC, 0x40],
         [P.hotCuePad, pads, 0x00, 8],
         [P.rollPad, pads, 0x10, 8],
-        [P.beatJumpPad, pads, 0x20, 8],
-        [P.beatJumpPad, pads, 0x60, 8],
         [P.samplerPlay, pads, 0x30, 8],
         [P.samplerPlay, pads, 0x70, 8],
         [P.samplerStop, pads, 0x38, 8],

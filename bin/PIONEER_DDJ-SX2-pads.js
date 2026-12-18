@@ -7,7 +7,7 @@
 PioneerDDJSX2.padModeNotes = {
     0x1B: PioneerDDJSX2.padModes.hotCue,
     0x1E: PioneerDDJSX2.padModes.roll,
-    0x20: PioneerDDJSX2.padModes.beatJump,
+    0x20: PioneerDDJSX2.padModes.slicer,
     0x22: PioneerDDJSX2.padModes.sampler,
     0x69: PioneerDDJSX2.padModes.cueLoop,
     0x6B: PioneerDDJSX2.padModes.savedLoop,
@@ -20,7 +20,13 @@ PioneerDDJSX2.setPadMode = function(channel, control, value) {
         return;
     }
     const P = PioneerDDJSX2;
-    const mode = P.padModeNotes[control];
+    let mode = P.padModeNotes[control];
+    if (mode === P.padModes.slicer && !P.settings.slicer) {
+        mode = P.padModes.beatJump;
+    }
+    if (P.padMode[channel] === P.padModes.slicerLoop && mode !== P.padModes.slicerLoop) {
+        P.setLoop(P.deckGroup(channel), false); // the domain loop belongs to the mode
+    }
     P.padMode[channel] = mode;
     let color = 0x7F;
     switch (mode) {
@@ -35,9 +41,15 @@ PioneerDDJSX2.setPadMode = function(channel, control, value) {
         color = P.settings.cueLoopColor;
         P.cueLoopLeds(channel);
         break;
-    case P.padModes.beatJump:
     case P.padModes.slicerLoop:
-        color = P.settings.beatjumpColors[P.beatjumpPrec[channel]];
+        P.slicerLoopOn(channel);
+        // fall through
+    case P.padModes.slicer:
+        color = P.settings.slicerColors[P.slicerDomain[channel]];
+        P.slicerLeds(channel);
+        break;
+    case P.padModes.beatJump:
+        P.beatJumpLeds(channel);
         break;
     }
     midi.sendShortMsg(0x90 + channel, control, color);
@@ -53,11 +65,18 @@ PioneerDDJSX2.rollParam = dir => function(channel, control, value) {
     }
 };
 
-PioneerDDJSX2.beatJumpParam = dir => function(channel, control, value) {
-    if (value === 0x7F) {
-        const prec = Math.max(0, Math.min(8, PioneerDDJSX2.beatjumpPrec[channel] + dir));
-        PioneerDDJSX2.beatjumpPrec[channel] = prec;
-        midi.sendShortMsg(0x90 + channel, 0x20, PioneerDDJSX2.settings.beatjumpColors[prec]);
+// slicer domain: 8, 16, 32 or 64 beats. not while a pad is held: the jump back counts slices.
+PioneerDDJSX2.slicerParam = dir => function(channel, control, value) {
+    const P = PioneerDDJSX2;
+    const domain = P.slicerDomain[channel] + dir;
+    if (value === 0x7F && domain >= 0 && domain < 4 && P.slicerPad[channel] < 0) {
+        P.slicerDomain[channel] = domain;
+        const looping = P.padMode[channel] === P.padModes.slicerLoop;
+        midi.sendShortMsg(0x90 + channel, looping ? 0x6D : 0x20, P.settings.slicerColors[domain]);
+        if (looping) {
+            P.slicerLoopOn(channel);
+        }
+        P.slicerLeds(channel);
     }
 };
 
@@ -84,16 +103,96 @@ PioneerDDJSX2.hotCuePad = function(channel, control, value) {
     engine.setValue(group, `hotcue_${n}_activate`, value === 0x7F ? 1 : 0);
 };
 
-// upper row jumps forward, lower row backward
-PioneerDDJSX2.beatJumpPad = function(channel, control, value) {
-    const deck = channel - 7;
-    const which = (control & 3) + PioneerDDJSX2.beatjumpPrec[deck];
-    if (value === 0x7F) {
-        const interval = PioneerDDJSX2.settings.loopIntervals[which];
-        const direction = control & 4 ? "backward" : "forward";
-        engine.setValue(PioneerDDJSX2.deckGroup(deck), `beatjump_${interval}_${direction}`, 1);
+// SLICER: the domain is the block of 8-64 beats under the playhead, counted from the first beat.
+// Its 8 slices are on the pads. Holding a pad loops its slice; on release the deck jumps to
+// where it would have been. SLICER LOOP: same, but the domain loops.
+// All jumps are whole slices (beatjump), so the deck never leaves the beat grid.
+
+PioneerDDJSX2.slicerBeats = deck => 8 << PioneerDDJSX2.slicerDomain[deck];
+
+// sample position of beat n, counted like currentBeat
+// shortcut: assumes a constant beat grid like currentBeat does, upgrade if Mixxx exposes beat positions.
+PioneerDDJSX2.beatPosition = function(group, n) {
+    const beatLength = engine.getValue(group, "track_samplerate") * 120 / engine.getValue(group, "file_bpm");
+    return engine.getValue(group, "beat_next") + (n - PioneerDDJSX2.currentBeat(group) - 1) * beatLength;
+};
+
+// unlike reloop_toggle, loop_enabled never jumps
+PioneerDDJSX2.loopBeats = function(group, start, beats) {
+    engine.setValue(group, "loop_start_position", PioneerDDJSX2.beatPosition(group, start));
+    engine.setValue(group, "loop_end_position", PioneerDDJSX2.beatPosition(group, start + beats));
+    engine.setValue(group, "loop_enabled", 1);
+};
+
+PioneerDDJSX2.slicerLoopOn = function(deck) {
+    const group = PioneerDDJSX2.deckGroup(deck);
+    const beat = PioneerDDJSX2.currentBeat(group);
+    const size = PioneerDDJSX2.slicerBeats(deck);
+    if (beat >= 0) {
+        PioneerDDJSX2.loopBeats(group, beat - beat % size, size);
     }
-    midi.sendShortMsg(0x90 + channel, control, value === 0x7F ? PioneerDDJSX2.settings.beatjumpColors[which] : 0x00);
+};
+
+// beatjump keeps the position within the beat; skip 0, it would still seek
+PioneerDDJSX2.beatJump = function(group, beats) {
+    if (beats) {
+        engine.setValue(group, "beatjump", beats);
+    }
+};
+
+// beatjump inside an active loop moves the loop instead, so loops go off first
+PioneerDDJSX2.slicerPadPress = function(channel, control, value) {
+    const P = PioneerDDJSX2;
+    const deck = channel - 7;
+    const group = P.deckGroup(deck);
+    const pad = control & 7;
+    const size = P.slicerBeats(deck);
+    const slice = size / 8;
+    const beat = P.currentBeat(group);
+    const now = beat + engine.getValue(group, "beat_distance");
+    if (value === 0x7F && beat >= 0) {
+        const jump = (pad - Math.floor(beat % size / slice)) * slice;
+        if (!engine.getValue(group, "play")) {
+            P.beatJump(group, jump);
+            return;
+        }
+        if (P.slicerPad[deck] < 0) {
+            P.slicerFrom[deck] = {beat: now, time: Date.now()};
+        }
+        P.slicerPad[deck] = pad;
+        engine.setValue(group, "loop_enabled", 0);
+        P.beatJump(group, jump);
+        P.loopBeats(group, beat - beat % slice + jump, slice);
+    } else if (value === 0 && pad === P.slicerPad[deck]) {
+        engine.setValue(group, "loop_enabled", 0);
+        if (beat >= 0) {
+            // the deck stays a whole number of slices from where the track would be,
+            // so the clock only has to be right within half a slice
+            const from = P.slicerFrom[deck];
+            const elapsed = (Date.now() - from.time) / 60000 * engine.getValue(group, "bpm");
+            let jump = Math.round((from.beat + elapsed - now) / slice) * slice;
+            const start = beat - beat % size;
+            if (control >= 0x60) { // slicer loop: wrap into the domain
+                jump -= Math.floor((beat + jump - start) / size) * size;
+            }
+            P.beatJump(group, jump);
+            if (control >= 0x60) {
+                P.loopBeats(group, start, size);
+            }
+        }
+        P.slicerPad[deck] = -1;
+    }
+};
+
+// BEAT JUMP (SLICER while settings.slicer is off): pad pairs jump back/forward by beatJumpSizes.
+// Top row: -1 +1 -4 +4, bottom row: -16 +16 -32 +32. Inside an active loop, beatjump moves the loop.
+PioneerDDJSX2.beatJumpPad = function(channel, control, value) {
+    const pad = control & 7;
+    const size = PioneerDDJSX2.settings.beatJumpSizes[pad >> 1];
+    if (value === 0x7F) {
+        PioneerDDJSX2.beatJump(PioneerDDJSX2.deckGroup(channel - 7), pad & 1 ? size : -size);
+    }
+    midi.sendShortMsg(0x90 + channel, control, value === 0x7F ? 0x40 : 0x7F); // white while held
 };
 
 PioneerDDJSX2.rollPad = function(channel, control, value) {
